@@ -1,0 +1,567 @@
+use gfxinfo::Gpu;
+use iced::widget::{button, column, container, progress_bar, row, rule, scrollable, text, Space};
+use iced::{time, Alignment, Background, Border, Color, Element, Length, Subscription, Theme};
+use std::time::Duration;
+use sysinfo::{Disks, System};
+
+const GB: f32 = 1024.0 * 1024.0 * 1024.0;
+
+#[derive(Debug, Clone, Default)]
+struct Processor {
+    frequency: u64,
+    vendor: String,
+    brand: String,
+    usage: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct GpuState {
+    available: bool,
+    vendor: String,
+    model: String,
+    family: String,
+    load_pct: u32,
+    used_vram: u64,
+    total_vram: u64,
+    temperature_mc: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Ram {
+    total_memory: f32,
+    used_memory: f32,
+    free_memory: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DiskUsage {
+    available_space: f32,
+    total_space: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Processes {
+    process_id: u64,
+    process_name: String,
+    process_memory: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AppState {
+    processor: Processor,
+    gpu: GpuState,
+    ram: Ram,
+    disk: DiskUsage,
+    process: Processes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Page {
+    #[default]
+    Overview,
+    CpuCores,
+    Gpu,
+    MemoryAndDisk,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Navigate(Page),
+    Tick,
+}
+
+struct App {
+    page: Page,
+    sys: System,
+    disks: Disks,
+    gpu: Option<Box<dyn Gpu>>,
+    state: AppState,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        let mut sys = System::new_all().expect("failed to init system");
+        sys.refresh_all();
+        let disks = Disks::new_with_refreshed_list().expect("failed to init disks");
+        let gpu = gfxinfo::active_gpu().ok();
+        let mut app = Self {
+            page: Page::default(),
+            sys,
+            disks,
+            gpu,
+            state: AppState::default(),
+        };
+        app.fill_state();
+        app
+    }
+}
+
+fn main() -> iced::Result {
+    iced::application(App::default, App::update, App::view)
+        .title("System Terminal")
+        .theme(Theme::Dark)
+        .subscription(App::subscription)
+        .run()
+}
+
+impl App {
+    fn update(&mut self, message: Message) {
+        match message {
+            Message::Navigate(page) => self.page = page,
+            Message::Tick => {
+                self.sys.refresh_all();
+                self.fill_state();
+            }
+        }
+    }
+
+    fn fill_state(&mut self) {
+        let s = &mut self.state;
+
+        s.ram.total_memory = self.sys.total_memory() as f32;
+        s.ram.used_memory = self.sys.used_memory() as f32;
+        s.ram.free_memory = self.sys.free_memory() as f32;
+
+        self.disks.refresh(true);
+        s.disk.total_space = 0.0;
+        s.disk.available_space = 0.0;
+        for disk in &self.disks {
+            s.disk.total_space += disk.total_space() as f32;
+            s.disk.available_space += disk.available_space() as f32;
+        }
+
+        if let Some(cpu) = self.sys.cpus().first() {
+            s.processor.frequency = cpu.frequency();
+            s.processor.vendor = cpu.vendor_id().to_owned();
+            s.processor.brand = cpu.brand().to_owned();
+            s.processor.usage = self.sys.global_cpu_usage();
+        }
+
+        if let Some(gpu) = &self.gpu {
+            let info = gpu.info();
+            s.gpu.available = true;
+            s.gpu.vendor = gpu.vendor().to_owned();
+            s.gpu.model = gpu.model().to_owned();
+            s.gpu.family = gpu.family().to_owned();
+            s.gpu.load_pct = info.load_pct().min(100);
+            s.gpu.used_vram = info.used_vram();
+            s.gpu.total_vram = info.total_vram();
+            s.gpu.temperature_mc = info.temperature();
+        } else {
+            s.gpu.available = false;
+        }
+
+        if let Ok(pid) = sysinfo::get_current_pid() {
+            if let Some(p) = self.sys.process(pid) {
+                s.process.process_name = p.name().to_string_lossy().into_owned();
+                s.process.process_id = pid.as_u32() as u64;
+                s.process.process_memory = p.memory() as f32;
+            }
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        time::every(Duration::from_secs(1)).map(|_| Message::Tick)
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let sidebar = container(
+            column![
+                text("System Terminal").size(18),
+                text("Live Monitor")
+                    .size(12)
+                    .color(Color::from_rgb(0.58, 0.63, 0.70)),
+                rule::horizontal(1),
+                nav_button("Overview", Page::Overview, self.page),
+                nav_button("CPU Cores", Page::CpuCores, self.page),
+                nav_button("GPU", Page::Gpu, self.page),
+                nav_button("Memory & Disk", Page::MemoryAndDisk, self.page),
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+        )
+        .width(190)
+        .height(Length::Fill)
+        .padding(14)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.10, 0.11, 0.14))),
+            border: Border {
+                color: Color::from_rgb(0.20, 0.22, 0.27),
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        });
+
+        let content: Element<'_, Message> = match self.page {
+            Page::Overview => overview_view(&self.state),
+            Page::CpuCores => cpu_cores_view(&self.sys),
+            Page::Gpu => gpu_view(&self.state.gpu),
+            Page::MemoryAndDisk => memory_and_disk_view(&self.state, &self.disks),
+        };
+
+        row![
+            sidebar,
+            container(scrollable(content))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(20)
+        ]
+        .into()
+    }
+}
+
+fn nav_button(label: &str, page: Page, active: Page) -> Element<'_, Message> {
+    button(text(label))
+        .width(Length::Fill)
+        .style(if page == active {
+            button::primary
+        } else {
+            button::secondary
+        })
+        .on_press(Message::Navigate(page))
+        .into()
+}
+
+fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .width(Length::Fill)
+        .padding(16)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.13, 0.15, 0.19))),
+            border: Border {
+                color: Color::from_rgb(0.23, 0.26, 0.32),
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn card_header<'a>(title: &'a str, badge: String, accent: Color) -> Element<'a, Message> {
+    row![
+        text(title).size(16),
+        Space::new().width(Length::Fill),
+        text(badge).size(16).color(accent),
+    ]
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn stat_row<'a>(label: impl Into<String>, value: String) -> Element<'a, Message> {
+    row![
+        text(label.into())
+            .size(13)
+            .color(Color::from_rgb(0.62, 0.67, 0.74)),
+        Space::new().width(Length::Fill),
+        text(value).size(13),
+    ]
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn overview_view(state: &AppState) -> Element<'_, Message> {
+    let cpu_card = card(
+        column![
+            card_header(
+                "CPU",
+                format!("{:.1}%", state.processor.usage),
+                Color::from_rgb(0.35, 0.72, 1.0),
+            ),
+            progress_bar(0.0..=100.0, state.processor.usage),
+            rule::horizontal(1),
+            stat_row("Brand", state.processor.brand.clone()),
+            stat_row("Vendor", state.processor.vendor.clone()),
+            stat_row("Frequency", format!("{} MHz", state.processor.frequency)),
+        ]
+        .spacing(10),
+    );
+
+    let gpu_card = if state.gpu.available {
+        let vram_pct = if state.gpu.total_vram > 0 {
+            (state.gpu.used_vram as f32 / state.gpu.total_vram as f32) * 100.0
+        } else {
+            0.0
+        };
+        let temp_text = if state.gpu.temperature_mc > 0 {
+            format!("{:.1} °C", state.gpu.temperature_mc as f32 / 1000.0)
+        } else {
+            "N/A".to_owned()
+        };
+
+        card(
+            column![
+                card_header(
+                    "GPU",
+                    format!("{}%", state.gpu.load_pct),
+                    Color::from_rgb(0.45, 0.88, 0.58),
+                ),
+                progress_bar(0.0..=100.0, state.gpu.load_pct as f32),
+                rule::horizontal(1),
+                stat_row("Model", state.gpu.model.clone()),
+                stat_row("Vendor", state.gpu.vendor.clone()),
+                stat_row(
+                    "VRAM",
+                    format!(
+                        "{:.2} / {:.2} GB ({:.0}%)",
+                        state.gpu.used_vram as f32 / GB,
+                        state.gpu.total_vram as f32 / GB,
+                        vram_pct
+                    ),
+                ),
+                stat_row("Temperature", temp_text),
+            ]
+            .spacing(10),
+        )
+    } else {
+        card(
+            column![
+                card_header("GPU", "N/A".to_owned(), Color::from_rgb(0.62, 0.67, 0.74)),
+                rule::horizontal(1),
+                text("No supported GPU detected.")
+                    .size(13)
+                    .color(Color::from_rgb(0.62, 0.67, 0.74)),
+            ]
+            .spacing(10),
+        )
+    };
+
+    let mem_pct = if state.ram.total_memory > 0.0 {
+        (state.ram.used_memory / state.ram.total_memory) * 100.0
+    } else {
+        0.0
+    };
+
+    let memory_card = card(
+        column![
+            card_header(
+                "Memory (RAM)",
+                format!("{:.1}%", mem_pct),
+                Color::from_rgb(0.80, 0.58, 1.0),
+            ),
+            progress_bar(0.0..=100.0, mem_pct),
+            rule::horizontal(1),
+            stat_row("Used", format!("{:.2} GB", state.ram.used_memory / GB)),
+            stat_row("Free", format!("{:.2} GB", state.ram.free_memory / GB)),
+            stat_row("Total", format!("{:.2} GB", state.ram.total_memory / GB)),
+        ]
+        .spacing(10),
+    );
+
+    let disk_used = (state.disk.total_space - state.disk.available_space).max(0.0);
+    let disk_pct = if state.disk.total_space > 0.0 {
+        (disk_used / state.disk.total_space) * 100.0
+    } else {
+        0.0
+    };
+
+    let storage_card = card(
+        column![
+            card_header(
+                "Storage",
+                format!("{:.1}%", disk_pct),
+                Color::from_rgb(1.0, 0.72, 0.35),
+            ),
+            progress_bar(0.0..=100.0, disk_pct),
+            rule::horizontal(1),
+            stat_row("Used", format!("{:.1} GB", disk_used / GB)),
+            stat_row(
+                "Available",
+                format!("{:.1} GB", state.disk.available_space / GB),
+            ),
+            stat_row("Total", format!("{:.1} GB", state.disk.total_space / GB)),
+        ]
+        .spacing(10),
+    );
+
+    let process_card = card(
+        column![
+            card_header(
+                "Current Process",
+                format!("PID {}", state.process.process_id),
+                Color::from_rgb(0.62, 0.67, 0.74),
+            ),
+            rule::horizontal(1),
+            row![
+                container(stat_row("Name", state.process.process_name.clone())).width(Length::Fill),
+                Space::new().width(24),
+                container(stat_row(
+                    "Memory",
+                    format!("{:.1} MB", state.process.process_memory / 1024.0 / 1024.0),
+                ))
+                .width(Length::Fill),
+            ],
+        ]
+        .spacing(10),
+    );
+
+    column![
+        column![
+            text("System Overview").size(24),
+            text("Real-time hardware & resource telemetry")
+                .size(13)
+                .color(Color::from_rgb(0.58, 0.63, 0.70)),
+        ]
+        .spacing(4),
+        row![cpu_card, gpu_card].spacing(16),
+        row![memory_card, storage_card].spacing(16),
+        process_card,
+    ]
+    .spacing(16)
+    .into()
+}
+
+fn gpu_view(gpu: &GpuState) -> Element<'_, Message> {
+    if !gpu.available {
+        return column![
+            text("GPU Information").size(24),
+            card(
+                text("No supported GPU detected.")
+                    .size(14)
+                    .color(Color::from_rgb(0.62, 0.67, 0.74)),
+            ),
+        ]
+        .spacing(16)
+        .into();
+    }
+
+    let vram_pct = if gpu.total_vram > 0 {
+        (gpu.used_vram as f32 / gpu.total_vram as f32) * 100.0
+    } else {
+        0.0
+    };
+    let temp_text = if gpu.temperature_mc > 0 {
+        format!("{:.1} °C", gpu.temperature_mc as f32 / 1000.0)
+    } else {
+        "N/A".to_owned()
+    };
+
+    column![
+        text("GPU Information").size(24),
+        card(
+            column![
+                card_header(
+                    "Adapter",
+                    format!("{}%", gpu.load_pct),
+                    Color::from_rgb(0.45, 0.88, 0.58),
+                ),
+                progress_bar(0.0..=100.0, gpu.load_pct as f32),
+                rule::horizontal(1),
+                stat_row("Model", gpu.model.clone()),
+                stat_row("Vendor", gpu.vendor.clone()),
+                stat_row("Family", gpu.family.clone()),
+                stat_row("Temperature", temp_text),
+            ]
+            .spacing(10),
+        ),
+        card(
+            column![
+                card_header(
+                    "Video Memory (VRAM)",
+                    format!("{:.1}%", vram_pct),
+                    Color::from_rgb(0.35, 0.72, 1.0),
+                ),
+                progress_bar(0.0..=100.0, vram_pct),
+                rule::horizontal(1),
+                stat_row("Used VRAM", format!("{:.2} GB", gpu.used_vram as f32 / GB)),
+                stat_row("Total VRAM", format!("{:.2} GB", gpu.total_vram as f32 / GB)),
+            ]
+            .spacing(10),
+        ),
+    ]
+    .spacing(16)
+    .into()
+}
+
+fn cpu_cores_view(sys: &System) -> Element<'_, Message> {
+    let cores = sys.cpus().iter().enumerate().map(|(i, cpu)| {
+        row![
+            text(format!("Core {i}")).width(80),
+            progress_bar(0.0..=100.0, cpu.usage()),
+            text(format!("{:.1}%", cpu.usage())).width(60),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    });
+
+    column![
+        text("Per-core CPU Usage").size(24),
+        card(
+            column![
+                card_header(
+                    "Global CPU",
+                    format!("{:.1}%", sys.global_cpu_usage()),
+                    Color::from_rgb(0.35, 0.72, 1.0),
+                ),
+                progress_bar(0.0..=100.0, sys.global_cpu_usage()),
+            ]
+            .spacing(10),
+        ),
+        card(column(cores).spacing(8)),
+    ]
+    .spacing(16)
+    .into()
+}
+
+fn memory_and_disk_view<'a>(state: &'a AppState, disks: &'a Disks) -> Element<'a, Message> {
+    let mem_pct = if state.ram.total_memory > 0.0 {
+        (state.ram.used_memory / state.ram.total_memory) * 100.0
+    } else {
+        0.0
+    };
+
+    let disk_rows = disks.iter().map(|disk| {
+        let total = disk.total_space() as f32;
+        let avail = disk.available_space() as f32;
+        let used = (total - avail).max(0.0);
+        let pct = if total > 0.0 {
+            (used / total) * 100.0
+        } else {
+            0.0
+        };
+        column![
+            stat_row(
+                format!(
+                    "{} ({})",
+                    disk.mount_point().display(),
+                    disk.name().to_string_lossy()
+                ),
+                format!("{:.1} / {:.1} GB ({:.1}%)", used / GB, total / GB, pct),
+            ),
+            progress_bar(0.0..=100.0, pct),
+        ]
+        .spacing(6)
+        .into()
+    });
+
+    column![
+        text("Memory & Disk").size(24),
+        card(
+            column![
+                card_header(
+                    "RAM",
+                    format!("{:.1}%", mem_pct),
+                    Color::from_rgb(0.80, 0.58, 1.0),
+                ),
+                progress_bar(0.0..=100.0, mem_pct),
+                rule::horizontal(1),
+                stat_row("Used", format!("{:.2} GB", state.ram.used_memory / GB)),
+                stat_row("Free", format!("{:.2} GB", state.ram.free_memory / GB)),
+                stat_row("Total", format!("{:.2} GB", state.ram.total_memory / GB)),
+            ]
+            .spacing(10),
+        ),
+        card(
+            column![
+                text("Disks").size(16),
+                rule::horizontal(1),
+                column(disk_rows).spacing(12),
+            ]
+            .spacing(10),
+        ),
+    ]
+    .spacing(16)
+    .into()
+}
