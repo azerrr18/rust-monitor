@@ -2,7 +2,7 @@ use gfxinfo::Gpu;
 use iced::widget::{button, column, container, progress_bar, row, rule, scrollable, text, Space};
 use iced::{time, Alignment, Background, Border, Color, Element, Length, Subscription, Theme};
 use std::time::Duration;
-use sysinfo::{Disks, System};
+use sysinfo::{Disks, ProcessesToUpdate, System};
 
 const GB: f32 = 1024.0 * 1024.0 * 1024.0;
 
@@ -62,16 +62,27 @@ enum Page {
     CpuCores,
     Gpu,
     MemoryAndDisk,
+    Processes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ProcessSort {
+    #[default]
+    Memory,
+    Cpu,
+    Name,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     Navigate(Page),
+    SortProcesses(ProcessSort),
     Tick,
 }
 
 struct App {
     page: Page,
+    process_sort: ProcessSort,
     sys: System,
     disks: Disks,
     gpu: Option<Box<dyn Gpu>>,
@@ -80,12 +91,12 @@ struct App {
 
 impl Default for App {
     fn default() -> Self {
-        let mut sys = System::new_all().expect("failed to init system");
-        sys.refresh_all();
+        let sys = System::new_all().expect("failed to init system");
         let disks = Disks::new_with_refreshed_list().expect("failed to init disks");
         let gpu = gfxinfo::active_gpu().ok();
         let mut app = Self {
             page: Page::default(),
+            process_sort: ProcessSort::default(),
             sys,
             disks,
             gpu,
@@ -107,9 +118,23 @@ fn main() -> iced::Result {
 impl App {
     fn update(&mut self, message: Message) {
         match message {
-            Message::Navigate(page) => self.page = page,
+            Message::Navigate(page) => {
+                self.page = page;
+                if page == Page::Processes {
+                    self.sys.refresh_processes(ProcessesToUpdate::All, true);
+                }
+            }
+            Message::SortProcesses(sort) => self.process_sort = sort,
             Message::Tick => {
-                self.sys.refresh_all();
+                self.sys.refresh_cpu_all();
+                self.sys.refresh_memory();
+                if self.page == Page::Processes {
+                    self.sys.refresh_processes(ProcessesToUpdate::All, true);
+                } else if let Ok(pid) = sysinfo::get_current_pid() {
+                    self.sys
+                        .refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+                }
+                self.disks.refresh(true);
                 self.fill_state();
             }
         }
@@ -122,7 +147,6 @@ impl App {
         s.ram.used_memory = self.sys.used_memory() as f32;
         s.ram.free_memory = self.sys.free_memory() as f32;
 
-        self.disks.refresh(true);
         s.disk.total_space = 0.0;
         s.disk.available_space = 0.0;
         for disk in &self.disks {
@@ -130,11 +154,11 @@ impl App {
             s.disk.available_space += disk.available_space() as f32;
         }
 
+        s.processor.usage = sanitize_pct(self.sys.global_cpu_usage());
         if let Some(cpu) = self.sys.cpus().first() {
             s.processor.frequency = cpu.frequency();
             s.processor.vendor = cpu.vendor_id().to_owned();
             s.processor.brand = cpu.brand().to_owned();
-            s.processor.usage = self.sys.global_cpu_usage();
         }
 
         if let Some(gpu) = &self.gpu {
@@ -176,6 +200,7 @@ impl App {
                 nav_button("CPU Cores", Page::CpuCores, self.page),
                 nav_button("GPU", Page::Gpu, self.page),
                 nav_button("Memory & Disk", Page::MemoryAndDisk, self.page),
+                nav_button("Processes", Page::Processes, self.page),
             ]
             .spacing(8)
             .width(Length::Fill),
@@ -198,16 +223,29 @@ impl App {
             Page::CpuCores => cpu_cores_view(&self.sys),
             Page::Gpu => gpu_view(&self.state.gpu),
             Page::MemoryAndDisk => memory_and_disk_view(&self.state, &self.disks),
+            Page::Processes => processes_view(&self.sys, self.process_sort),
         };
 
         row![
             sidebar,
-            container(scrollable(content))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(20)
+            container(
+                scrollable(content)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(20)
         ]
         .into()
+    }
+}
+
+fn sanitize_pct(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
     }
 }
 
@@ -220,6 +258,17 @@ fn nav_button(label: &str, page: Page, active: Page) -> Element<'_, Message> {
             button::secondary
         })
         .on_press(Message::Navigate(page))
+        .into()
+}
+
+fn sort_button(label: &str, sort: ProcessSort, active: ProcessSort) -> Element<'_, Message> {
+    button(text(label).size(13))
+        .style(if sort == active {
+            button::primary
+        } else {
+            button::secondary
+        })
+        .on_press(Message::SortProcesses(sort))
         .into()
 }
 
@@ -280,7 +329,7 @@ fn overview_view(state: &AppState) -> Element<'_, Message> {
 
     let gpu_card = if state.gpu.available {
         let vram_pct = if state.gpu.total_vram > 0 {
-            (state.gpu.used_vram as f32 / state.gpu.total_vram as f32) * 100.0
+            sanitize_pct((state.gpu.used_vram as f32 / state.gpu.total_vram as f32) * 100.0)
         } else {
             0.0
         };
@@ -328,7 +377,7 @@ fn overview_view(state: &AppState) -> Element<'_, Message> {
     };
 
     let mem_pct = if state.ram.total_memory > 0.0 {
-        (state.ram.used_memory / state.ram.total_memory) * 100.0
+        sanitize_pct((state.ram.used_memory / state.ram.total_memory) * 100.0)
     } else {
         0.0
     };
@@ -351,7 +400,7 @@ fn overview_view(state: &AppState) -> Element<'_, Message> {
 
     let disk_used = (state.disk.total_space - state.disk.available_space).max(0.0);
     let disk_pct = if state.disk.total_space > 0.0 {
-        (disk_used / state.disk.total_space) * 100.0
+        sanitize_pct((disk_used / state.disk.total_space) * 100.0)
     } else {
         0.0
     };
@@ -409,6 +458,7 @@ fn overview_view(state: &AppState) -> Element<'_, Message> {
         process_card,
     ]
     .spacing(16)
+    .width(Length::Fill)
     .into()
 }
 
@@ -423,11 +473,12 @@ fn gpu_view(gpu: &GpuState) -> Element<'_, Message> {
             ),
         ]
         .spacing(16)
+        .width(Length::Fill)
         .into();
     }
 
     let vram_pct = if gpu.total_vram > 0 {
-        (gpu.used_vram as f32 / gpu.total_vram as f32) * 100.0
+        sanitize_pct((gpu.used_vram as f32 / gpu.total_vram as f32) * 100.0)
     } else {
         0.0
     };
@@ -471,18 +522,22 @@ fn gpu_view(gpu: &GpuState) -> Element<'_, Message> {
         ),
     ]
     .spacing(16)
+    .width(Length::Fill)
     .into()
 }
 
 fn cpu_cores_view(sys: &System) -> Element<'_, Message> {
+    let global = sanitize_pct(sys.global_cpu_usage());
     let cores = sys.cpus().iter().enumerate().map(|(i, cpu)| {
+        let usage = sanitize_pct(cpu.usage());
         row![
             text(format!("Core {i}")).width(80),
-            progress_bar(0.0..=100.0, cpu.usage()),
-            text(format!("{:.1}%", cpu.usage())).width(60),
+            progress_bar(0.0..=100.0, usage),
+            text(format!("{usage:.1}%")).width(60),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
+        .width(Length::Fill)
         .into()
     });
 
@@ -492,22 +547,23 @@ fn cpu_cores_view(sys: &System) -> Element<'_, Message> {
             column![
                 card_header(
                     "Global CPU",
-                    format!("{:.1}%", sys.global_cpu_usage()),
+                    format!("{global:.1}%"),
                     Color::from_rgb(0.35, 0.72, 1.0),
                 ),
-                progress_bar(0.0..=100.0, sys.global_cpu_usage()),
+                progress_bar(0.0..=100.0, global),
             ]
             .spacing(10),
         ),
-        card(column(cores).spacing(8)),
+        card(column(cores).spacing(8).width(Length::Fill)),
     ]
     .spacing(16)
+    .width(Length::Fill)
     .into()
 }
 
 fn memory_and_disk_view<'a>(state: &'a AppState, disks: &'a Disks) -> Element<'a, Message> {
     let mem_pct = if state.ram.total_memory > 0.0 {
-        (state.ram.used_memory / state.ram.total_memory) * 100.0
+        sanitize_pct((state.ram.used_memory / state.ram.total_memory) * 100.0)
     } else {
         0.0
     };
@@ -517,7 +573,7 @@ fn memory_and_disk_view<'a>(state: &'a AppState, disks: &'a Disks) -> Element<'a
         let avail = disk.available_space() as f32;
         let used = (total - avail).max(0.0);
         let pct = if total > 0.0 {
-            (used / total) * 100.0
+            sanitize_pct((used / total) * 100.0)
         } else {
             0.0
         };
@@ -533,6 +589,7 @@ fn memory_and_disk_view<'a>(state: &'a AppState, disks: &'a Disks) -> Element<'a
             progress_bar(0.0..=100.0, pct),
         ]
         .spacing(6)
+        .width(Length::Fill)
         .into()
     });
 
@@ -557,11 +614,105 @@ fn memory_and_disk_view<'a>(state: &'a AppState, disks: &'a Disks) -> Element<'a
             column![
                 text("Disks").size(16),
                 rule::horizontal(1),
-                column(disk_rows).spacing(12),
+                column(disk_rows).spacing(12).width(Length::Fill),
             ]
             .spacing(10),
         ),
     ]
     .spacing(16)
+    .width(Length::Fill)
+    .into()
+}
+
+fn format_memory(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB_F64: f64 = MB * 1024.0;
+    if bytes as f64 >= GB_F64 {
+        format!("{:.2} GB", bytes as f64 / GB_F64)
+    } else if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    }
+}
+
+fn processes_view(sys: &System, sort_by: ProcessSort) -> Element<'_, Message> {
+    let total_count = sys.processes().len();
+    let mut procs: Vec<_> = sys.processes().iter().collect();
+
+    match sort_by {
+        ProcessSort::Memory => procs.sort_by(|a, b| b.1.memory().cmp(&a.1.memory())),
+        ProcessSort::Cpu => procs.sort_by(|a, b| {
+            b.1.cpu_usage()
+                .partial_cmp(&a.1.cpu_usage())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        ProcessSort::Name => procs.sort_by(|a, b| {
+            a.1.name()
+                .to_string_lossy()
+                .to_lowercase()
+                .cmp(&b.1.name().to_string_lossy().to_lowercase())
+        }),
+    }
+
+    let header = row![
+        text("PID").size(14).width(70),
+        text("Name").size(14).width(Length::Fill),
+        text("CPU %").size(14).width(80),
+        text("Memory").size(14).width(100),
+    ]
+    .spacing(12)
+    .padding([4, 8]);
+
+    let rows = procs.into_iter().take(150).map(|(pid, proc_info)| {
+        let cpu = if proc_info.cpu_usage().is_finite() {
+            proc_info.cpu_usage().max(0.0)
+        } else {
+            0.0
+        };
+        row![
+            text(pid.as_u32().to_string())
+                .size(13)
+                .color(Color::from_rgb(0.62, 0.67, 0.74))
+                .width(70),
+            text(proc_info.name().to_string_lossy().into_owned())
+                .size(13)
+                .width(Length::Fill),
+            text(format!("{cpu:.1}%")).size(13).width(80),
+            text(format_memory(proc_info.memory())).size(13).width(100),
+        ]
+        .spacing(12)
+        .padding([4, 8])
+        .align_y(Alignment::Center)
+        .into()
+    });
+
+    column![
+        row![
+            text(format!("Processes ({total_count})"))
+                .size(24)
+                .width(Length::Fill),
+            row![
+                text("Sort:").size(13),
+                sort_button("Memory", ProcessSort::Memory, sort_by),
+                sort_button("CPU", ProcessSort::Cpu, sort_by),
+                sort_button("Name", ProcessSort::Name, sort_by),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        card(
+            column![
+                header,
+                rule::horizontal(1),
+                column(rows).spacing(4).width(Length::Fill),
+            ]
+            .spacing(6),
+        ),
+    ]
+    .spacing(16)
+    .width(Length::Fill)
     .into()
 }
