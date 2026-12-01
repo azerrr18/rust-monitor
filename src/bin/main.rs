@@ -1,8 +1,8 @@
 use gfxinfo::Gpu;
 use iced::widget::{button, column, container, progress_bar, row, rule, scrollable, text, Space};
 use iced::{time, Alignment, Background, Border, Color, Element, Length, Subscription, Theme};
-use std::time::Duration;
-use sysinfo::{Disks, ProcessesToUpdate, System};
+use std::time::{Duration, Instant};
+use sysinfo::{Components, Disks, Networks, ProcessesToUpdate, System};
 
 const GB: f32 = 1024.0 * 1024.0 * 1024.0;
 
@@ -47,12 +47,47 @@ struct Processes {
 }
 
 #[derive(Debug, Clone, Default)]
+struct NetworkInterfaceStat {
+    name: String,
+    rx_bytes_per_sec: f64,
+    tx_bytes_per_sec: f64,
+    total_rx: u64,
+    total_tx: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct NetworkState {
+    download_bytes_per_sec: f64,
+    upload_bytes_per_sec: f64,
+    total_received: u64,
+    total_transmitted: u64,
+    interfaces: Vec<NetworkInterfaceStat>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SensorReading {
+    label: String,
+    temp_c: Option<f32>,
+    max_c: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SensorsState {
+    cpu_temp_c: Option<f32>,
+    gpu_temp_c: Option<f32>,
+    fan_rpm: Option<u32>,
+    readings: Vec<SensorReading>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct AppState {
     processor: Processor,
     gpu: GpuState,
     ram: Ram,
     disk: DiskUsage,
     process: Processes,
+    network: NetworkState,
+    sensors: SensorsState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -62,6 +97,8 @@ enum Page {
     CpuCores,
     Gpu,
     MemoryAndDisk,
+    Network,
+    Sensors,
     Processes,
 }
 
@@ -85,6 +122,9 @@ struct App {
     process_sort: ProcessSort,
     sys: System,
     disks: Disks,
+    networks: Networks,
+    components: Components,
+    last_network_tick: Instant,
     gpu: Option<Box<dyn Gpu>>,
     state: AppState,
 }
@@ -93,12 +133,17 @@ impl Default for App {
     fn default() -> Self {
         let sys = System::new_all().expect("failed to init system");
         let disks = Disks::new_with_refreshed_list().expect("failed to init disks");
+        let networks = Networks::new_with_refreshed_list().expect("failed to init networks");
+        let components = Components::new_with_refreshed_list().expect("failed to init components");
         let gpu = gfxinfo::active_gpu().ok();
         let mut app = Self {
             page: Page::default(),
             process_sort: ProcessSort::default(),
             sys,
             disks,
+            networks,
+            components,
+            last_network_tick: Instant::now(),
             gpu,
             state: AppState::default(),
         };
@@ -111,8 +156,18 @@ fn main() -> iced::Result {
     iced::application(App::default, App::update, App::view)
         .title("System Terminal")
         .theme(Theme::Dark)
+        .window(window_settings())
         .subscription(App::subscription)
         .run()
+}
+
+fn window_settings() -> iced::window::Settings {
+    let mut settings = iced::window::Settings::default();
+    #[cfg(target_os = "windows")]
+    {
+        settings.platform_specific.drag_and_drop = false;
+    }
+    settings
 }
 
 impl App {
@@ -135,6 +190,8 @@ impl App {
                         .refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
                 }
                 self.disks.refresh(true);
+                self.networks.refresh(true);
+                self.components.refresh(true);
                 self.fill_state();
             }
         }
@@ -182,6 +239,97 @@ impl App {
                 s.process.process_memory = p.memory() as f32;
             }
         }
+
+        let elapsed_secs = self.last_network_tick.elapsed().as_secs_f64().max(0.001);
+        self.last_network_tick = Instant::now();
+
+        let mut total_rx_delta: u64 = 0;
+        let mut total_tx_delta: u64 = 0;
+        let mut total_rx: u64 = 0;
+        let mut total_tx: u64 = 0;
+        let mut ifaces = Vec::new();
+
+        for (name, data) in &self.networks {
+            let rx = data.received();
+            let tx = data.transmitted();
+            total_rx_delta = total_rx_delta.saturating_add(rx);
+            total_tx_delta = total_tx_delta.saturating_add(tx);
+            total_rx = total_rx.saturating_add(data.total_received());
+            total_tx = total_tx.saturating_add(data.total_transmitted());
+            ifaces.push(NetworkInterfaceStat {
+                name: name.to_string_lossy().into_owned(),
+                rx_bytes_per_sec: rx as f64 / elapsed_secs,
+                tx_bytes_per_sec: tx as f64 / elapsed_secs,
+                total_rx: data.total_received(),
+                total_tx: data.total_transmitted(),
+            });
+        }
+        ifaces.sort_by(|a, b| {
+            (b.rx_bytes_per_sec + b.tx_bytes_per_sec)
+                .partial_cmp(&(a.rx_bytes_per_sec + a.tx_bytes_per_sec))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        s.network = NetworkState {
+            download_bytes_per_sec: total_rx_delta as f64 / elapsed_secs,
+            upload_bytes_per_sec: total_tx_delta as f64 / elapsed_secs,
+            total_received: total_rx,
+            total_transmitted: total_tx,
+            interfaces: ifaces,
+        };
+
+        let mut cpu_temp_c: Option<f32> = None;
+        let mut gpu_temp_c: Option<f32> = if s.gpu.available && s.gpu.temperature_mc > 0 {
+            Some(s.gpu.temperature_mc as f32 / 1000.0)
+        } else {
+            None
+        };
+        let mut fan_rpm: Option<u32> = None;
+        let mut readings = Vec::new();
+
+        for component in &self.components {
+            let label = component.label().to_owned();
+            let lower = label.to_lowercase();
+            let temp = component.temperature().filter(|t| t.is_finite());
+            let max_c = component.max().filter(|t| t.is_finite());
+
+            if cpu_temp_c.is_none()
+                && (lower.contains("cpu")
+                    || lower.contains("package")
+                    || lower.contains("core")
+                    || lower.contains("tctl")
+                    || lower.contains("tdie"))
+            {
+                cpu_temp_c = temp;
+            }
+            if gpu_temp_c.is_none() && lower.contains("gpu") {
+                gpu_temp_c = temp;
+            }
+            if fan_rpm.is_none() && lower.contains("fan") {
+                if let Some(val) = temp {
+                    if val >= 0.0 {
+                        fan_rpm = Some(val.round() as u32);
+                    }
+                }
+            }
+
+            readings.push(SensorReading {
+                label,
+                temp_c: temp,
+                max_c,
+            });
+        }
+
+        if cpu_temp_c.is_none() {
+            cpu_temp_c = readings.iter().find_map(|r| r.temp_c);
+        }
+
+        s.sensors = SensorsState {
+            cpu_temp_c,
+            gpu_temp_c,
+            fan_rpm,
+            readings,
+        };
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -200,6 +348,8 @@ impl App {
                 nav_button("CPU Cores", Page::CpuCores, self.page),
                 nav_button("GPU", Page::Gpu, self.page),
                 nav_button("Memory & Disk", Page::MemoryAndDisk, self.page),
+                nav_button("Network", Page::Network, self.page),
+                nav_button("Sensors", Page::Sensors, self.page),
                 nav_button("Processes", Page::Processes, self.page),
             ]
             .spacing(8)
@@ -223,6 +373,8 @@ impl App {
             Page::CpuCores => cpu_cores_view(&self.sys),
             Page::Gpu => gpu_view(&self.state.gpu),
             Page::MemoryAndDisk => memory_and_disk_view(&self.state, &self.disks),
+            Page::Network => network_view(&self.state.network),
+            Page::Sensors => sensors_view(&self.state.sensors),
             Page::Processes => processes_view(&self.sys, self.process_sort),
         };
 
@@ -424,6 +576,39 @@ fn overview_view(state: &AppState) -> Element<'_, Message> {
         .spacing(10),
     );
 
+    let network_card = card(
+        column![
+            card_header(
+                "Network",
+                format!("{} ifaces", state.network.interfaces.len()),
+                Color::from_rgb(0.32, 0.85, 0.85),
+            ),
+            rule::horizontal(1),
+            stat_row(
+                "Download",
+                format_speed(state.network.download_bytes_per_sec),
+            ),
+            stat_row("Upload", format_speed(state.network.upload_bytes_per_sec)),
+            stat_row("Total RX", format_memory(state.network.total_received)),
+        ]
+        .spacing(10),
+    );
+
+    let sensors_card = card(
+        column![
+            card_header(
+                "Hardware Sensors",
+                format!("{} sensors", state.sensors.readings.len()),
+                Color::from_rgb(1.0, 0.48, 0.48),
+            ),
+            rule::horizontal(1),
+            stat_row("CPU Temp", format_temp(state.sensors.cpu_temp_c)),
+            stat_row("GPU Temp", format_temp(state.sensors.gpu_temp_c)),
+            stat_row("Fan Speed", format_fan(state.sensors.fan_rpm)),
+        ]
+        .spacing(10),
+    );
+
     let process_card = card(
         column![
             card_header(
@@ -455,6 +640,7 @@ fn overview_view(state: &AppState) -> Element<'_, Message> {
         .spacing(4),
         row![cpu_card, gpu_card].spacing(16),
         row![memory_card, storage_card].spacing(16),
+        row![network_card, sensors_card].spacing(16),
         process_card,
     ]
     .spacing(16)
@@ -634,6 +820,160 @@ fn format_memory(bytes: u64) -> String {
     } else {
         format!("{:.0} KB", bytes as f64 / 1024.0)
     }
+}
+
+fn format_speed(bytes_per_sec: f64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB_S: f64 = MB * 1024.0;
+    let bps = bytes_per_sec.max(0.0);
+    if bps >= GB_S {
+        format!("{:.2} GB/s", bps / GB_S)
+    } else if bps >= MB {
+        format!("{:.2} MB/s", bps / MB)
+    } else if bps >= KB {
+        format!("{:.1} KB/s", bps / KB)
+    } else {
+        format!("{:.0} B/s", bps)
+    }
+}
+
+fn format_temp(temp_c: Option<f32>) -> String {
+    match temp_c {
+        Some(t) => format!("{t:.1} °C"),
+        None => "N/A".to_owned(),
+    }
+}
+
+fn format_fan(fan_rpm: Option<u32>) -> String {
+    match fan_rpm {
+        Some(rpm) => format!("{rpm} RPM"),
+        None => "N/A".to_owned(),
+    }
+}
+
+fn network_view(network: &NetworkState) -> Element<'_, Message> {
+    let iface_rows = network.interfaces.iter().map(|iface| {
+        card(
+            column![
+                card_header(
+                    &iface.name,
+                    format!("↓ {}  ↑ {}", format_speed(iface.rx_bytes_per_sec), format_speed(iface.tx_bytes_per_sec)),
+                    Color::from_rgb(0.32, 0.85, 0.85),
+                ),
+                rule::horizontal(1),
+                stat_row("Download Speed", format_speed(iface.rx_bytes_per_sec)),
+                stat_row("Upload Speed", format_speed(iface.tx_bytes_per_sec)),
+                stat_row("Total Downloaded", format_memory(iface.total_rx)),
+                stat_row("Total Uploaded", format_memory(iface.total_tx)),
+            ]
+            .spacing(8),
+        )
+    });
+
+    column![
+        text("Network Monitoring").size(24),
+        row![
+            card(
+                column![
+                    card_header(
+                        "Download Speed",
+                        format_speed(network.download_bytes_per_sec),
+                        Color::from_rgb(0.35, 0.72, 1.0),
+                    ),
+                    rule::horizontal(1),
+                    stat_row("Total Received", format_memory(network.total_received)),
+                ]
+                .spacing(10),
+            ),
+            card(
+                column![
+                    card_header(
+                        "Upload Speed",
+                        format_speed(network.upload_bytes_per_sec),
+                        Color::from_rgb(0.45, 0.88, 0.58),
+                    ),
+                    rule::horizontal(1),
+                    stat_row("Total Transmitted", format_memory(network.total_transmitted)),
+                ]
+                .spacing(10),
+            ),
+        ]
+        .spacing(16),
+        column(iface_rows).spacing(12).width(Length::Fill),
+    ]
+    .spacing(16)
+    .width(Length::Fill)
+    .into()
+}
+
+fn sensors_view(sensors: &SensorsState) -> Element<'_, Message> {
+    let readings_content: Element<'_, Message> = if sensors.readings.is_empty() {
+        text("No additional hardware sensors exposed by the OS.")
+            .size(13)
+            .color(Color::from_rgb(0.62, 0.67, 0.74))
+            .into()
+    } else {
+        let rows = sensors.readings.iter().map(|r| {
+            let max_str = r
+                .max_c
+                .map(|m| format!(" (max {m:.1} °C)"))
+                .unwrap_or_default();
+            stat_row(
+                r.label.clone(),
+                format!("{}{}", format_temp(r.temp_c), max_str),
+            )
+        });
+        column(rows).spacing(8).width(Length::Fill).into()
+    };
+
+    column![
+        text("Hardware Sensors").size(24),
+        row![
+            card(
+                column![
+                    card_header(
+                        "CPU Temperature",
+                        format_temp(sensors.cpu_temp_c),
+                        Color::from_rgb(1.0, 0.48, 0.48),
+                    ),
+                ]
+                .spacing(8),
+            ),
+            card(
+                column![
+                    card_header(
+                        "GPU Temperature",
+                        format_temp(sensors.gpu_temp_c),
+                        Color::from_rgb(1.0, 0.72, 0.35),
+                    ),
+                ]
+                .spacing(8),
+            ),
+            card(
+                column![
+                    card_header(
+                        "Fan Speed",
+                        format_fan(sensors.fan_rpm),
+                        Color::from_rgb(0.32, 0.85, 0.85),
+                    ),
+                ]
+                .spacing(8),
+            ),
+        ]
+        .spacing(16),
+        card(
+            column![
+                text("All Detected Sensors").size(16),
+                rule::horizontal(1),
+                readings_content,
+            ]
+            .spacing(10),
+        ),
+    ]
+    .spacing(16)
+    .width(Length::Fill)
+    .into()
 }
 
 fn processes_view(sys: &System, sort_by: ProcessSort) -> Element<'_, Message> {
