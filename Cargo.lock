@@ -3808,23 +3808,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
-name = "rust"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "crossterm",
- "gfxinfo",
- "iced",
- "plotters",
- "plotters-backend",
- "plotters-iced2",
- "ratatui",
- "serde",
- "sysinfo",
- "wgpu 30.0.2",
-]
-
-[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4332,6 +4315,23 @@ dependencies = [
  "objc2-io-kit",
  "objc2-open-directory",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "system-terminal"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "crossterm",
+ "gfxinfo",
+ "iced",
+ "plotters",
+ "plotters-backend",
+ "plotters-iced2",
+ "ratatui",
+ "serde",
+ "sysinfo",
+ "wgpu 30.0.2",
 ]
 
 [[package]]

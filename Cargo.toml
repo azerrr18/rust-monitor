@@ -1,5 +1,5 @@
 [package]
-name = " system terminal"
+name = "system-terminal"
 version = "0.1.0"
 edition = "2021"
 
