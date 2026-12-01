@@ -23,3 +23,7 @@ path = "src/bin/ui/navigation.rs"
 [[bin]]
 name = "cpu_info"
 path = "src/bin/ui/cpu_info.rs"
+
+[[bin]]
+name = "system-terminal"
+path = "src/bin/main.rs"
