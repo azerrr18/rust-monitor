@@ -6,7 +6,8 @@ Built as a course project for **System Programming** by Azer Hesenov (group 604.
 
 ![System Terminal overview](docs/screenshot.png)
 
-> Put your screenshot at `docs/screenshot.png`, or change the path above.
+> <img width="1026" height="805" alt="image" src="https://github.com/user-attachments/assets/f99b35a6-d5ac-4d7d-a9ad-238c5e6ce96c" />
+
 
 ## Overview
 
@@ -46,9 +47,13 @@ All dependencies and their exact versions are listed in `Cargo.toml` and `Cargo.
 Clone the repository and go to the project folder:
 
 ```bash
-git clone <your-repository-url> rust-monitor
+git clone <https://github.com/azerrr18/rust-monitor> rust-monitor
 cd rust-monitor
 ```
+
+
+
+
 
 Run the application in release mode:
 
@@ -66,8 +71,19 @@ cargo run --release --locked --bin system-terminal
 ```
 
 ## Demo
+ <
 
-> Add a video or GIF of the terminal here. On GitHub you can drag a video file into the README editor, or link a GIF: `![Demo](docs/demo.gif)`.
+
+
+https://github.com/user-attachments/assets/342af4de-19d4-461b-8749-0da183e93e98
+
+
+
+
+
+
+
+
 
 ## How it works
 
@@ -78,4 +94,4 @@ cargo run --release --locked --bin system-terminal
 
 ## Author
 
-**Azer Hesenov**, group 604.24E, subject: System Programming.
+**Azer Hesenov**
